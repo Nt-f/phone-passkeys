@@ -26,6 +26,7 @@
   ],
   "background": {
     "scripts": [
+      "policy.js",
       "background.js"
     ],
     "persistent": true
@@ -36,10 +37,12 @@
         "<all_urls>"
       ],
       "js": [
+        "policy.js",
         "bridge.js"
       ],
       "run_at": "document_start",
-      "all_frames": true
+      "all_frames": true,
+      "match_about_blank": true
     },
     {
       "matches": [

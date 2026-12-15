@@ -16,23 +16,36 @@
   if (!window.isSecureContext) return;
   if (typeof CredentialsContainer === 'undefined' || typeof PublicKeyCredential === 'undefined') return;
 
-  const MARK = '__phonePasskeysInstalled';
-  if (Object.prototype.hasOwnProperty.call(window, MARK)) return;
-  Object.defineProperty(window, MARK, { value: true });
-
   // When true, PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()
   // resolves true so that sites offer passkey sign-in / passkey creation even
-  // though Linux has no built-in platform authenticator. The phone fills that role.
+  // though Linux has no built-in platform authenticator. The phone fills that
+  // role. The claim is only made while the native host is installed and
+  // Bluetooth works; otherwise the browser's own answer is returned.
   const CLAIM_PLATFORM_AUTHENTICATOR = true;
 
   const REQ = 'phone-passkeys:request';
+  const ACK = 'phone-passkeys:ack';
   const RES = 'phone-passkeys:response';
   const CANCEL = 'phone-passkeys:cancel';
+  const STATUS_QUERY = 'phone-passkeys:status-query';
+  const STATUS = 'phone-passkeys:status';
+  // If the bridge does not acknowledge a request this quickly, it is not there
+  // (e.g. the extension was removed or updated): use the browser's own flow.
+  const ACK_TIMEOUT_MS = 2000;
+  const STATUS_TIMEOUT_MS = 1500;
 
   const proto = CredentialsContainer.prototype;
+  // If this script already ran in this document (Firefox can inject content
+  // scripts again, e.g. when the extension is updated), keep the first
+  // wrappers: wrapping them again would make the "native" fallback point at
+  // the wrapper. The earlier copy keeps working through the new bridge, which
+  // speaks the same messages.
+  const INSTALLED = Symbol.for('phone-passkeys.wrapper');
+  if (proto.get && proto.get[INSTALLED]) return;
   const nativeGet = proto.get;
   const nativeCreate = proto.create;
   const nativeGetClientCapabilities = PublicKeyCredential.getClientCapabilities;
+  const nativeIsUvpaa = PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable;
 
   // ---------------------------------------------------------------- helpers
 
@@ -188,22 +201,55 @@
   // ------------------------------------------------------------ messaging
 
   const pending = new Map();
+  const acked = new Set();
+  const statusWaiters = new Map();
   let counter = 0;
+
+  const newId = () => `${Date.now().toString(36)}-${(++counter).toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 
   window.addEventListener('message', (event) => {
     if (event.source !== window) return;
     const data = event.data;
-    if (!data || data.type !== RES) return;
-    const settle = pending.get(data.requestId);
-    if (!settle) return;
-    pending.delete(data.requestId);
-    settle(data);
+    if (!data || typeof data !== 'object') return;
+    if (data.type === ACK) {
+      if (pending.has(data.requestId)) acked.add(data.requestId);
+    } else if (data.type === RES) {
+      const settle = pending.get(data.requestId);
+      if (!settle) return;
+      pending.delete(data.requestId);
+      acked.delete(data.requestId);
+      settle(data);
+    } else if (data.type === STATUS) {
+      const settle = statusWaiters.get(data.requestId);
+      if (!settle) return;
+      statusWaiters.delete(data.requestId);
+      settle(data.available === true);
+    }
   });
+
+  // Whether the native host is installed and has Bluetooth, asked once per
+  // document (the background caches the answer across documents).
+  let hostAvailablePromise = null;
+  function hostAvailable() {
+    if (!hostAvailablePromise) {
+      hostAvailablePromise = new Promise((resolve) => {
+        const requestId = newId();
+        const timer = setTimeout(() => {
+          statusWaiters.delete(requestId);
+          hostAvailablePromise = null; // no answer is not a "no": ask again next time
+          resolve(false);
+        }, STATUS_TIMEOUT_MS);
+        statusWaiters.set(requestId, (available) => { clearTimeout(timer); resolve(available); });
+        window.postMessage({ type: STATUS_QUERY, requestId }, '*');
+      });
+    }
+    return hostAvailablePromise;
+  }
 
   function requestViaPhone(cmd, options, thisArg) {
     const publicKey = toJsonOptions(options.publicKey);
     const signal = options.signal;
-    const requestId = `${Date.now().toString(36)}-${(++counter).toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    const requestId = newId();
 
     return new Promise((resolve, reject) => {
       if (signal && signal.aborted) {
@@ -213,12 +259,21 @@
       const onAbort = () => {
         if (!pending.has(requestId)) return;
         pending.delete(requestId);
+        acked.delete(requestId);
         window.postMessage({ type: CANCEL, requestId }, '*');
         reject(signal.reason || domException('The operation was aborted.', 'AbortError'));
       };
       if (signal) signal.addEventListener('abort', onAbort, { once: true });
 
+      const ackTimer = setTimeout(() => {
+        if (!pending.has(requestId) || acked.has(requestId)) return;
+        // Nobody is listening: hand the request to the browser.
+        pending.get(requestId)({ useNative: true });
+        pending.delete(requestId);
+      }, ACK_TIMEOUT_MS);
+
       pending.set(requestId, (msg) => {
+        clearTimeout(ackTimer);
         if (signal) signal.removeEventListener('abort', onAbort);
         if (msg.useNative) {
           // The user picked the browser's built-in flow (e.g. a USB security key).
@@ -253,35 +308,33 @@
     return !!(options && typeof options === 'object' && options.publicKey && options.mediation !== 'conditional');
   }
 
-  Object.defineProperty(proto, 'get', {
-    configurable: true, enumerable: true, writable: true,
-    value: function get(options) {
-      if (!shouldIntercept(options)) return nativeGet.apply(this, arguments);
-      return requestViaPhone('get', options, this);
-    },
-  });
-
-  Object.defineProperty(proto, 'create', {
-    configurable: true, enumerable: true, writable: true,
-    value: function create(options) {
-      if (!shouldIntercept(options)) return nativeCreate.apply(this, arguments);
-      return requestViaPhone('create', options, this);
-    },
-  });
+  const wrappedGet = function get(options) {
+    if (!shouldIntercept(options)) return nativeGet.apply(this, arguments);
+    return requestViaPhone('get', options, this);
+  };
+  const wrappedCreate = function create(options) {
+    if (!shouldIntercept(options)) return nativeCreate.apply(this, arguments);
+    return requestViaPhone('create', options, this);
+  };
+  Object.defineProperty(wrappedGet, INSTALLED, { value: true });
+  Object.defineProperty(proto, 'get', { configurable: true, enumerable: true, writable: true, value: wrappedGet });
+  Object.defineProperty(proto, 'create', { configurable: true, enumerable: true, writable: true, value: wrappedCreate });
 
   if (CLAIM_PLATFORM_AUTHENTICATOR) {
-    PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable = function () {
-      return Promise.resolve(true);
+    PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable = async function isUserVerifyingPlatformAuthenticatorAvailable() {
+      if (await hostAvailable()) return true;
+      return typeof nativeIsUvpaa === 'function' ? nativeIsUvpaa.call(PublicKeyCredential) : false;
     };
   }
 
-  PublicKeyCredential.getClientCapabilities = async function () {
+  PublicKeyCredential.getClientCapabilities = async function getClientCapabilities() {
     let caps = {};
     try {
       if (typeof nativeGetClientCapabilities === 'function') {
         caps = await nativeGetClientCapabilities.call(PublicKeyCredential);
       }
     } catch (e) { /* ignore */ }
+    if (!(await hostAvailable())) return caps;
     const extra = { hybridTransport: true, relatedOrigins: true };
     if (CLAIM_PLATFORM_AUTHENTICATOR) {
       extra.passkeyPlatformAuthenticator = true;

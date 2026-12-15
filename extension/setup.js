@@ -6,7 +6,7 @@ async function check() {
   status.textContent = 'Checking…';
   let result;
   try {
-    result = await browser.runtime.sendMessage({ type: 'hostStatus' });
+    result = await browser.runtime.sendMessage({ type: 'hostStatus', fresh: true });
   } catch (e) {
     result = { installed: false, error: e && e.message };
   }

@@ -12,6 +12,12 @@ offers natively.
   requests. Requests with `mediation: "conditional"` and non-WebAuthn
   credentials are passed to the browser's own implementation untouched.
 - `bridge.js` (isolated world): relays the request to the background script.
+- `policy.js` (background and isolated world): in nested frames, the
+  background applies the embedder's Permissions Policy
+  (`<iframe allow="publickey-credentials-get">`) the way the browser does. It
+  asks the tab's content scripts over runtime messaging (invisible to pages)
+  which frame element holds the requesting frame (`runtime.getFrameId`), and
+  walks up to the top. Frames the policy does not allow are left to the browser.
 - `background.js`: takes the origin from the port sender (the browser's own
   view of the frame, never page data), opens a dialog window with the QR code,
   and talks to a native messaging host.
@@ -41,16 +47,20 @@ offers natively.
 
 ## Behaviour without the native host
 
-If the host is not installed, the first intercepted request is handed back to
-the browser's own WebAuthn implementation (`useNative`) and a setup tab opens
-once. Built-in authenticators and security keys therefore keep working after
-installing the extension alone.
+If the host is not installed, every intercepted request is handed back to the
+browser's own WebAuthn implementation (`useNative`) and a setup tab opens once
+per browser session. Built-in authenticators and security keys therefore keep
+working after installing the extension alone. `page.js` only reports a
+platform authenticator to sites while the host is installed and Bluetooth
+works.
 
 ## How to test
 
 1. Linux machine with a Bluetooth adapter; Android phone (Google Password
    Manager) or iPhone (iCloud Keychain).
-2. Build and register the host: `./install.sh --host-only` (needs Rust).
+2. Build and register the host: `./install.sh --host-only` (needs Rust), or
+   install the prebuilt one from a release:
+   `./install.sh --host-only --binary ./phone-passkeys-host`.
 3. Open https://webauthn.io → Register. The QR dialog opens; scan it with the
    phone and approve. Then Authenticate with the same passkey.
 4. The toolbar popup and the setup page (add-on preferences) report whether
