@@ -28,3 +28,4 @@ strip = true
 # see vendor/libwebauthn/UPSTREAM_COMMIT and VENDOR.md.
 [patch.crates-io]
 libwebauthn = { path = "vendor/libwebauthn" }
+pxp = { path = "vendor/pxp" }
