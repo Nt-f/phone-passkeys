@@ -27,17 +27,20 @@
       <ul>
         <li>Linux with Bluetooth turned on (BlueZ). Bluetooth is only used to confirm the phone is nearby.</li>
         <li>A phone or tablet with passkeys: Android (Google Password Manager) or iPhone/iPad (iCloud Keychain).</li>
-        <li>To build the helper: Rust (<code>cargo</code>), <code>pkg-config</code>, OpenSSL and D-Bus development headers.</li>
+        <li>To build the helper yourself: Rust (<code>cargo</code>), <code>pkg-config</code>, OpenSSL and D-Bus development headers. Not needed for the prebuilt helper.</li>
       </ul>
     </section>
 
     <section class="card">
       <h2>2. Install the native host</h2>
-      <p>Get the source and run the installer. It builds the helper and registers it with the browser (under <code>~/.mozilla/native-messaging-hosts</code>).</p>
+      <p><strong>Prebuilt (x86-64, no Rust needed).</strong> Download <code>phone-passkeys-host-linux-x86_64.tar.gz</code> from the <a href="https://github.com/Victorohrn/phone-passkeys/releases" target="_blank" rel="noopener">releases page</a>, then:</p>
+      <pre><code>tar xzf phone-passkeys-host-linux-x86_64.tar.gz
+./install.sh --host-only --binary ./phone-passkeys-host</code></pre>
+      <p><strong>From source.</strong></p>
       <pre><code>git clone https://github.com/Victorohrn/phone-passkeys.git
 cd phone-passkeys
 ./install.sh --host-only</code></pre>
-      <p class="muted">Prebuilt binaries, when available, are listed on the project's releases page.</p>
+      <p class="muted">The installer copies the helper to <code>~/.local/share/phone-passkeys/</code> and registers it under <code>~/.mozilla/native-messaging-hosts</code>. Flatpak and Snap builds of the browser cannot start it; use a distribution or tarball build. <code>./install.sh --uninstall</code> removes it.</p>
     </section>
 
     <section class="card">
