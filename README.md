@@ -48,7 +48,16 @@ describes the patch; it is meant to go upstream.
 Two ways, depending on where the extension comes from.
 
 **From addons.mozilla.org (once published).** Install the extension from the
-store; a setup tab opens. Then install only the native host:
+store; a setup tab opens. Then install only the native host, either prebuilt
+(x86-64, from the [releases page](https://github.com/Victorohrn/phone-passkeys/releases),
+no Rust needed):
+
+```sh
+tar xzf phone-passkeys-host-linux-x86_64.tar.gz
+./install.sh --host-only --binary ./phone-passkeys-host
+```
+
+or from source:
 
 ```sh
 git clone https://github.com/Victorohrn/phone-passkeys.git
@@ -66,9 +75,16 @@ handed back to Firefox unchanged, so nothing breaks.
 ./install.sh
 ```
 
-This builds `host/` in release mode, writes the native messaging manifest to
+This builds `host/` in release mode, copies the binary to
+`~/.local/share/phone-passkeys/` (so `cargo clean` or moving the checkout does
+not break anything), writes the native messaging manifest to
 `~/.mozilla/native-messaging-hosts/phone_passkeys_host.json` (Zen reads the same
 location as Firefox), and packages the extension to `dist/phone-passkeys.xpi`.
+`./install.sh --uninstall` removes the host and its registration.
+
+Flatpak and Snap builds of Zen/Firefox cannot start native messaging hosts
+outside their sandbox, so they are not supported; use a distribution package or
+the upstream tarball build.
 
 Then in Zen:
 

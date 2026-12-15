@@ -30,7 +30,10 @@ jobs:
       - name: Package host
         run: |
           mkdir -p dist
-          tar -C host/target/release -czf dist/phone-passkeys-host-linux-x86_64.tar.gz phone-passkeys-host
+          # The binary plus the installer: `./install.sh --host-only --binary ./phone-passkeys-host`
+          tar -czf dist/phone-passkeys-host-linux-x86_64.tar.gz \
+            -C "$GITHUB_WORKSPACE/host/target/release" phone-passkeys-host \
+            -C "$GITHUB_WORKSPACE" install.sh
       - uses: actions/upload-artifact@v4
         with:
           name: host-linux-x86_64
