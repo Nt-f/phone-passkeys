@@ -16,9 +16,17 @@ globalThis.window = globalThis;
 globalThis.isSecureContext = true;
 globalThis.addEventListener = (type, fn) => { if (type === 'message') listeners.push(fn); };
 const posted = [];
+// Stands in for bridge.js: acknowledges requests and answers status queries.
+const bridge = { present: true, hostAvailable: true };
 globalThis.postMessage = (data) => {
   posted.push(data);
   queueMicrotask(() => { for (const fn of [...listeners]) fn({ source: globalThis, data }); });
+  if (!bridge.present) return;
+  if (data.type === 'phone-passkeys:request') {
+    globalThis.postMessage({ type: 'phone-passkeys:ack', requestId: data.requestId });
+  } else if (data.type === 'phone-passkeys:status-query') {
+    globalThis.postMessage({ type: 'phone-passkeys:status', requestId: data.requestId, available: bridge.hostAvailable });
+  }
 };
 class CredentialsContainer {
   get(options) { return Promise.resolve({ native: 'get', options }); }
@@ -33,8 +41,23 @@ class AuthenticatorAssertionResponse {}
 Object.assign(globalThis, { CredentialsContainer, PublicKeyCredential, AuthenticatorAttestationResponse, AuthenticatorAssertionResponse });
 Object.defineProperty(globalThis, 'navigator', { value: { credentials: Object.create(CredentialsContainer.prototype) }, configurable: true });
 
-// Load page.js as a classic script.
-new Function(source)();
+// Load page.js as a classic script; `load()` gives a fresh document.
+const load = () => new Function(source)();
+const originalStatics = {
+  uvpaa: PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable,
+  caps: PublicKeyCredential.getClientCapabilities,
+  get: CredentialsContainer.prototype.get,
+  create: CredentialsContainer.prototype.create,
+};
+function reload() {
+  PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable = originalStatics.uvpaa;
+  PublicKeyCredential.getClientCapabilities = originalStatics.caps;
+  Object.defineProperty(CredentialsContainer.prototype, 'get', { value: originalStatics.get, configurable: true, writable: true });
+  Object.defineProperty(CredentialsContainer.prototype, 'create', { value: originalStatics.create, configurable: true, writable: true });
+  listeners.length = 0;
+  load();
+}
+load();
 
 const b64u = (bytes) => Buffer.from(bytes).toString('base64url');
 const bytesOf = (buf) => Array.from(new Uint8Array(buf));
@@ -145,11 +168,59 @@ await test('AbortSignal rejects with AbortError and sends a cancel', async () =>
   assert.ok(posted.some((m) => m.type === 'phone-passkeys:cancel' && m.requestId === req.requestId));
 });
 
-await test('capability probes advertise hybrid transport', async () => {
+await test('capability probes advertise hybrid transport when the host is available', async () => {
   assert.equal(await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable(), true);
   const caps = await PublicKeyCredential.getClientCapabilities();
   assert.equal(caps.hybridTransport, true);
   assert.equal(caps.conditionalGet, true);
+});
+
+await test('capability probes return the browser\'s answer when the host is missing', async () => {
+  bridge.hostAvailable = false;
+  reload();
+  assert.equal(await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable(), false);
+  const caps = await PublicKeyCredential.getClientCapabilities();
+  assert.equal(caps.hybridTransport, false);
+  assert.equal(caps.passkeyPlatformAuthenticator, undefined);
+  bridge.hostAvailable = true;
+  reload();
+});
+
+await test('no extension marker is exposed to the page', async () => {
+  assert.equal(Object.getOwnPropertyNames(globalThis).some((k) => /phone/i.test(k)), false);
+});
+
+await test('requests fall back to the browser when no bridge acknowledges them', async () => {
+  bridge.present = false;
+  try {
+    const options = { publicKey: { challenge: new Uint8Array([1]) } };
+    const r = await navigator.credentials.get(options);
+    assert.equal(r.native, 'get');
+    assert.equal(r.options, options);
+  } finally {
+    bridge.present = true;
+  }
+});
+
+await test('running page.js twice keeps the first wrappers and the real native fallback', async () => {
+  load(); // second injection into the same document, without resetting anything
+  const before = posted.filter((m) => m.type === 'phone-passkeys:request').length;
+  const options = { publicKey: { challenge: new Uint8Array([1]) } };
+  const p = navigator.credentials.get(options);
+  await tick();
+  assert.equal(posted.filter((m) => m.type === 'phone-passkeys:request').length, before + 1);
+  reply(nextRequest().requestId, { useNative: true });
+  const r = await p;
+  assert.equal(r.native, 'get');
+  assert.equal(r.options, options);
+});
+
+await test('a status query that times out is asked again later', async () => {
+  reload();
+  bridge.present = false;
+  assert.equal(await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable(), false);
+  bridge.present = true;
+  assert.equal(await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable(), true);
 });
 
 console.log(`\n${passed} test(s) passed${process.exitCode ? ', some FAILED' : ''}`);

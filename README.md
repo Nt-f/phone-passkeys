@@ -86,7 +86,10 @@ Then in Zen:
 1. A site calls `navigator.credentials.get({ publicKey })` (or `create`).
 2. `page.js` serialises the options to WebAuthn JSON and hands them to the
    background script. Requests with `mediation: "conditional"` (autofill) and
-   non-WebAuthn credentials go to Firefox untouched.
+   non-WebAuthn credentials go to Firefox untouched. In a nested frame, the
+   embedder's Permissions Policy is applied first (`policy.js`): a cross-origin
+   iframe needs `allow="publickey-credentials-get"` (or `-create`), as it would
+   without the extension.
 3. The background script derives the origin from the frame that asked (never
    from page data), starts the host, and opens the dialog window.
 4. The host validates `rp.id` against the origin (Public Suffix List plus
@@ -114,6 +117,8 @@ waits for your phone or cancels after `--wait` seconds. It exits non-zero if
 the host misbehaves (no QR, no clean cancel, no clean exit).
 
 Unit tests for the host: `cargo test --manifest-path host/Cargo.toml`.
+Unit tests for the extension (Node 22): `node tools/page-js-test.mjs`,
+`node tools/policy-test.mjs`, `node tools/background-test.mjs`.
 Tests of the vendored libwebauthn (including the largeBlob patch):
 `cargo test --lib --manifest-path host/vendor/libwebauthn/Cargo.toml`.
 
@@ -130,9 +135,15 @@ Tests of the vendored libwebauthn (including the largeBlob patch):
   `~/.config/phone-passkeys/debug`; the host then appends a debug log
   (including the CTAP exchange with the phone) to
   `~/.cache/phone-passkeys/host.log`. Remove the flag file when done.
-- **A site does not detect passkey support.** `page.js` reports a platform
-  authenticator as available (`CLAIM_PLATFORM_AUTHENTICATOR`) so that sites
-  offer passkey sign-in; flip the constant if a site misbehaves.
+  **The debug log is sensitive**: it contains the request options, the
+  returned credential and the raw exchange with the phone, including
+  large-blob contents (Apple stores device keys there). It is created readable
+  only by you (mode 0600); delete it after use and review it before sharing.
+- **A site does not detect passkey support.** While the host is installed and
+  Bluetooth works, `page.js` reports a platform authenticator as available
+  (`CLAIM_PLATFORM_AUTHENTICATOR`) so that sites offer passkey sign-in; flip
+  the constant if a site misbehaves. Without a working host, sites get the
+  browser's own answer.
 - **Phone shows an error after scanning.** The host always closes the tunnel
   cleanly on cancel; if it happens on a successful sign-in, capture the debug
   log and the phone model.
@@ -143,7 +154,13 @@ Tests of the vendored libwebauthn (including the largeBlob patch):
 - No "remember this phone" (state-assisted) flow yet: every sign-in scans a QR
   code. libwebauthn supports it, so it is a natural next step.
 - No conditional UI (passkey autofill), which would need browser integration.
-- Only `https://` origins and `http://localhost`.
+- Only `https://` origins and `http://localhost`; other origins (e.g.
+  `http://127.0.0.1`) are left to the browser.
+- Permissions Policy response headers cannot be read by an extension, so in
+  nested frames only the iframe `allow` attribute and the default policy are
+  applied.
+- Sites can still tell that `navigator.credentials.get` has been replaced
+  (e.g. via `Function.prototype.toString`).
 - Unsigned extension: Zen needs `xpinstall.signatures.required=false`, or sign it
   yourself through addons.mozilla.org (unlisted).
 
@@ -168,8 +185,7 @@ Everything an AMO submission needs is in the repo:
 
 Before the first upload, settle the two things that cannot change afterwards:
 the add-on ID (`browser_specific_settings.gecko.id` in `extension/manifest.json`)
-and the name. Also replace the placeholder `homepage_url` / repository links with
-the real repository. Every later submission needs a higher `version`.
+and the name. Every later submission needs a higher `version`.
 
 Listed add-ons get a full human review. Reviewers can read the host source in
 `host/` and follow `REVIEWER_NOTES.md`; the extension contains no minified or
@@ -185,7 +201,7 @@ release. That gives store users a download instead of a Rust build.
 extension/          WebExtension (manifest v2, Firefox/Zen)
 host/               Rust native messaging host (libwebauthn)
 host/vendor/        libwebauthn with the native largeBlob patch (host/VENDOR.md)
-tools/              packaging script, host smoke test, page.js unit test
+tools/              packaging script, host smoke test, extension unit tests
 install.sh          build + register (+ package)
 sign.sh             sign / submit through addons.mozilla.org
 amo-metadata.json   store listing metadata

@@ -17,12 +17,26 @@ const DIALOG_WIDTH = 460;
 const DIALOG_HEIGHT = 720;
 const ERROR_LINGER_MS = 7000;
 const NATIVE_DISCONNECT_GRACE_MS = 1500;
+// The dialog opens once the host has said something, or after this delay, so a
+// missing host (request handed back to the browser) does not flash a window.
+const DIALOG_DELAY_MS = 400;
+// The host gives up after at most 10 minutes; if it never answers (crash,
+// dropped message), the request still ends.
+const REQUEST_WATCHDOG_MS = 11 * 60 * 1000;
+// How long a host status probe is reused for page capability queries.
+const STATUS_TTL_OK_MS = 5 * 60 * 1000;
+const STATUS_TTL_MISSING_MS = 30 * 1000;
 const SETUP_URL = browser.runtime.getURL('setup.html');
-const SETUP_THROTTLE_MS = 60 * 1000;
+const CONTAINER_QUERY = 'phone-passkeys:container';
+const MAX_FRAME_DEPTH = 16;
 
 let active = null;   // request currently being served
 let current = null;  // most recent request (kept so the dialog can show a final error)
-let setupShownAt = 0;
+let setupShownThisSession = false;
+let statusCache = null; // { at, ok, promise }
+// Request ports whose page went away or cancelled while the frame policy was
+// being checked (before the request became active).
+const closedPorts = new WeakSet();
 
 function log(...args) {
   console.log('[phone-passkeys]', ...args);
@@ -52,7 +66,7 @@ browser.runtime.onInstalled.addListener((details) => {
 });
 
 // Spawns the host once to see whether it is installed and Bluetooth works.
-async function pingHost() {
+async function probeHost() {
   try {
     const reply = await browser.runtime.sendNativeMessage(HOST_NAME, { type: 'ping' });
     return {
@@ -65,10 +79,37 @@ async function pingHost() {
   }
 }
 
-async function openSetup(force) {
+// Cached host status. Pages ask for it on every isUserVerifyingPlatform-
+// AuthenticatorAvailable() call, which must not spawn a process each time.
+function hostStatus(fresh) {
   const now = Date.now();
-  if (!force && now - setupShownAt < SETUP_THROTTLE_MS) return;
-  setupShownAt = now;
+  if (!fresh && statusCache) {
+    const ttl = statusCache.ok ? STATUS_TTL_OK_MS : STATUS_TTL_MISSING_MS;
+    if (now - statusCache.at < ttl) return statusCache.promise;
+  }
+  const entry = { at: now, ok: false, promise: null };
+  entry.promise = probeHost().then((s) => {
+    entry.ok = !!(s.installed && s.bluetooth);
+    return s;
+  });
+  statusCache = entry;
+  return entry.promise;
+}
+
+function forgetHostStatus() {
+  statusCache = null;
+}
+
+// Warm the cache so the first page that asks gets an answer at once.
+hostStatus(false).catch(() => {});
+
+// Opens the setup page: always when asked to (force), otherwise at most once
+// per browser session (when a request finds the host missing).
+async function openSetup(force) {
+  if (!force) {
+    if (setupShownThisSession) return;
+  }
+  setupShownThisSession = true;
   try {
     await browser.tabs.create({ url: SETUP_URL });
   } catch (e) {
@@ -78,7 +119,7 @@ async function openSetup(force) {
 
 browser.runtime.onMessage.addListener((msg) => {
   if (!msg || typeof msg !== 'object') return undefined;
-  if (msg.type === 'hostStatus') return pingHost();
+  if (msg.type === 'hostStatus') return hostStatus(msg.fresh === true);
   if (msg.type === 'openSetup') return openSetup(true).then(() => true);
   return undefined;
 });
@@ -90,24 +131,77 @@ function onRequestPort(port) {
     if (!msg || typeof msg !== 'object') return;
     if (msg.type === 'start') {
       startRequest(port, msg);
-    } else if (msg.type === 'cancel' && active && active.requestPort === port) {
-      finish(active, errorReply('AbortError', 'The operation was aborted.'));
+    } else if (msg.type === 'cancel') {
+      if (active && active.requestPort === port) finish(active, errorReply('AbortError', 'The operation was aborted.'));
+      else closedPorts.add(port);
     }
   });
   port.onDisconnect.addListener(() => {
+    closedPorts.add(port);
     if (active && active.requestPort === port) finish(active, null);
   });
+}
+
+// Origins the host can serve (libwebauthn accepts https and http://localhost).
+function isSupportedOrigin(origin) {
+  return !!origin && (origin.startsWith('https://') || /^http:\/\/localhost(:\d+)?$/.test(origin));
+}
+
+// Permissions Policy of a nested frame (see policy.js). Walks up from the
+// requesting frame, asking the tab's content scripts which frame element holds
+// each frame; only extension code takes part, so a page cannot forge the
+// answer. Unanswerable steps deny, which leaves the request to the browser.
+async function framePolicy(tabId, frameId, origin, cmd) {
+  const deny = { enabled: false, sameOriginWithAncestors: false };
+  if (tabId == null) return deny;
+  const links = [];
+  let fid = frameId;
+  let childOrigin = origin;
+  while (fid !== 0) {
+    if (links.length >= MAX_FRAME_DEPTH) return deny;
+    let info;
+    try {
+      info = await browser.tabs.sendMessage(tabId, { type: CONTAINER_QUERY, frameId: fid });
+    } catch (e) {
+      return deny;
+    }
+    if (!info || typeof info !== 'object' || typeof info.frameId !== 'number' || info.frameId === fid) return deny;
+    const parentOrigin = typeof info.origin === 'string' ? info.origin : null;
+    links.push({
+      childOrigin,
+      parentOrigin,
+      allowAttr: typeof info.allow === 'string' ? info.allow : null,
+      srcOrigin: typeof info.srcOrigin === 'string' ? info.srcOrigin : null,
+    });
+    childOrigin = parentOrigin;
+    fid = info.frameId;
+  }
+  return PhonePasskeysPolicy.evaluateChain(PhonePasskeysPolicy.FEATURES[cmd], links);
 }
 
 async function startRequest(port, msg) {
   const sender = port.sender || {};
   const origin = originOf(sender.url);
-  if (!origin || !(origin.startsWith('https://') || /^http:\/\/localhost(:\d+)?$/.test(origin))) {
-    port.postMessage(errorReply('SecurityError', 'Phone Passkeys only works on https pages (or http://localhost).'));
+  if (!isSupportedOrigin(origin)) {
+    // e.g. http://127.0.0.1: let the browser decide, as it would without us.
+    port.postMessage({ useNative: true });
     return;
   }
+  const cmd = msg.cmd === 'create' ? 'create' : 'get';
   const topOrigin = sender.tab && sender.tab.url ? originOf(sender.tab.url) : origin;
-  const crossOrigin = (sender.frameId || 0) > 0 && !!topOrigin && topOrigin !== origin;
+  let crossOrigin = false;
+  if ((sender.frameId || 0) > 0) {
+    const policy = await framePolicy(sender.tab && sender.tab.id, sender.frameId, origin, cmd);
+    if (closedPorts.has(port)) return;
+    if (!policy.enabled) {
+      // The embedder did not allow WebAuthn here; the browser will refuse it.
+      port.postMessage({ useNative: true });
+      return;
+    }
+    // Cross-origin unless same-origin with every ancestor (A inside B inside A
+    // is cross-origin although the top origin matches).
+    crossOrigin = !policy.sameOriginWithAncestors || topOrigin !== origin;
+  }
 
   if (active) {
     port.postMessage(errorReply('NotAllowedError', 'Another passkey request is already in progress.'));
@@ -119,7 +213,7 @@ async function startRequest(port, msg) {
 
   const req = {
     id: String(msg.requestId),
-    cmd: msg.cmd === 'create' ? 'create' : 'get',
+    cmd,
     origin,
     topOrigin: crossOrigin ? topOrigin : null,
     rpId,
@@ -127,7 +221,10 @@ async function startRequest(port, msg) {
     tabWindowId: sender.tab ? sender.tab.windowId : null,
     nativePort: null,
     dialogWindowId: null,
+    dialogRequested: false,
+    dialogClosed: false,
     dialogPort: null,
+    watchdog: null,
     state: 'starting',
     detail: null,
     qrSvg: null,
@@ -138,6 +235,12 @@ async function startRequest(port, msg) {
   active = req;
   current = req;
   log(`start ${req.cmd} for ${rpId} (${origin}${crossOrigin ? ' in ' + topOrigin : ''})`);
+  req.watchdog = setTimeout(() => {
+    finish(req, errorReply('NotAllowedError', 'The operation timed out.'), {
+      linger: true,
+      detail: 'The native host stopped responding.',
+    });
+  }, REQUEST_WATCHDOG_MS);
 
   let native;
   try {
@@ -159,6 +262,7 @@ async function startRequest(port, msg) {
       // The host is not installed or cannot start. Hand the request back to the
       // browser so built-in authenticators keep working, and show the setup page.
       log(`native host unavailable (${message}); falling back to the browser`);
+      forgetHostStatus();
       finish(req, { useNative: true });
       openSetup(false);
       return;
@@ -174,26 +278,17 @@ async function startRequest(port, msg) {
     cmd: req.cmd,
     origin,
     topOrigin: req.topOrigin || undefined,
+    crossOrigin: crossOrigin || undefined,
     options: publicKey,
   });
 
-  try {
-    const win = await browser.windows.create({
-      url: browser.runtime.getURL('dialog.html'),
-      type: 'popup',
-      width: DIALOG_WIDTH,
-      height: DIALOG_HEIGHT,
-    });
-    req.dialogWindowId = win.id;
-    if (req.done && !req.lingering) closeDialog(req);
-  } catch (e) {
-    log('could not open the dialog window', e);
-  }
+  setTimeout(() => { if (!req.done) ensureDialog(req); }, DIALOG_DELAY_MS);
 }
 
 function onNativeMessage(req, m) {
   if (!m || typeof m !== 'object' || req.done) return;
   req.hostResponded = true;
+  ensureDialog(req);
   switch (m.type) {
     case 'qr':
       req.qrSvg = m.svg;
@@ -223,6 +318,7 @@ function finish(req, reply, opts = {}) {
   if (req.done) return;
   req.done = true;
   if (active === req) active = null;
+  clearTimeout(req.watchdog);
 
   if (reply) {
     try { req.requestPort.postMessage(reply); } catch (e) { /* page went away */ }
@@ -239,6 +335,7 @@ function finish(req, reply, opts = {}) {
 
   if (opts.linger) {
     req.lingering = true;
+    ensureDialog(req);
     setDialogState(req, 'error', opts.detail || (reply && reply.error && reply.error.message) || 'Something went wrong.');
     setTimeout(() => closeDialog(req), ERROR_LINGER_MS);
   } else {
@@ -272,7 +369,23 @@ function setDialogState(req, state, detail) {
   }
 }
 
+function ensureDialog(req) {
+  if (req.dialogRequested || req.dialogClosed || (req.done && !req.lingering)) return;
+  req.dialogRequested = true;
+  browser.windows.create({
+    url: browser.runtime.getURL('dialog.html'),
+    type: 'popup',
+    width: DIALOG_WIDTH,
+    height: DIALOG_HEIGHT,
+  }).then((win) => {
+    req.dialogWindowId = win.id;
+    // The request may have ended while the window was being created.
+    if (req.dialogClosed || (req.done && !req.lingering)) closeDialog(req);
+  }, (e) => log('could not open the dialog window', e));
+}
+
 function closeDialog(req) {
+  req.dialogClosed = true;
   const id = req.dialogWindowId;
   req.dialogWindowId = null;
   if (id != null) browser.windows.remove(id).catch(() => {});
