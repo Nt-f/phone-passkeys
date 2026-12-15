@@ -49,6 +49,15 @@ pub fn spawn_stdin_reader() -> mpsc::Receiver<Value> {
     rx
 }
 
+/// Why a message could not be delivered to the browser.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SendError {
+    /// The message is larger than the browser accepts (1 MB).
+    TooLarge(usize),
+    /// Serialisation or the stdout write failed.
+    Failed,
+}
+
 /// Serialises framed JSON messages to stdout; safe to share between tasks.
 pub struct Writer {
     stdout: Mutex<std::io::Stdout>,
@@ -59,26 +68,52 @@ impl Writer {
         Self { stdout: Mutex::new(std::io::stdout()) }
     }
 
+    /// Sends a message, logging (and otherwise ignoring) failures. Use
+    /// [`Writer::try_send`] where a lost message must be reported instead.
     pub fn send(&self, msg: &Value) {
-        let bytes = match serde_json::to_vec(msg) {
-            Ok(b) => b,
-            Err(e) => {
-                warn!(%e, "could not serialise outgoing message");
-                return;
-            }
-        };
-        if bytes.len() > MAX_OUTGOING {
-            warn!(len = bytes.len(), "outgoing message exceeds the 1 MB limit; dropped");
-            return;
-        }
+        let _ = self.try_send(msg);
+    }
+
+    pub fn try_send(&self, msg: &Value) -> Result<(), SendError> {
+        let bytes = encode(msg)?;
         let mut out = self.stdout.lock().unwrap_or_else(|p| p.into_inner());
         let len = (bytes.len() as u32).to_ne_bytes();
-        let result = out
-            .write_all(&len)
+        out.write_all(&len)
             .and_then(|_| out.write_all(&bytes))
-            .and_then(|_| out.flush());
-        if let Err(e) = result {
-            warn!(%e, "could not write to stdout");
-        }
+            .and_then(|_| out.flush())
+            .map_err(|e| {
+                warn!(%e, "could not write to stdout");
+                SendError::Failed
+            })
+    }
+}
+
+/// Serialises a message and checks it against the browser's size limit.
+fn encode(msg: &Value) -> Result<Vec<u8>, SendError> {
+    let bytes = serde_json::to_vec(msg).map_err(|e| {
+        warn!(%e, "could not serialise outgoing message");
+        SendError::Failed
+    })?;
+    if bytes.len() > MAX_OUTGOING {
+        warn!(len = bytes.len(), "outgoing message exceeds the 1 MB limit; dropped");
+        return Err(SendError::TooLarge(bytes.len()));
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn small_messages_encode() {
+        assert!(encode(&json!({"type": "pong"})).is_ok());
+    }
+
+    #[test]
+    fn oversized_messages_are_rejected() {
+        let big = "x".repeat(MAX_OUTGOING);
+        assert!(matches!(encode(&json!({ "blob": big })), Err(SendError::TooLarge(n)) if n > MAX_OUTGOING));
     }
 }

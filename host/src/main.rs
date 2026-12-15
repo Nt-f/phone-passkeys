@@ -166,10 +166,18 @@ fn debug_log_file() -> Option<std::fs::File> {
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".cache"))
         .join("phone-passkeys");
-    std::fs::create_dir_all(&cache_dir).ok()?;
-    std::fs::OpenOptions::new()
+    // The log holds request options, the returned credential and the raw CTAP
+    // exchange (including large-blob contents), so only the user may read it.
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&cache_dir).ok()?;
+    let path = cache_dir.join("host.log");
+    let file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(cache_dir.join("host.log"))
-        .ok()
+        .mode(0o600)
+        .open(&path)
+        .ok()?;
+    // A log created by an earlier version may be world-readable.
+    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    Some(file)
 }
