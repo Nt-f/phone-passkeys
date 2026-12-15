@@ -29,7 +29,14 @@ because icloud.com reads device-trust keys out of the passkey's large blob.
 - `webauthn.rs`: `native_large_blob_output` reads
   `unsignedExtensionOutputs["largeBlob"]` (`{blob, originalSize}` /
   `{written}`), inflating the DEFLATE payload with a size cap.
-- `ops/webauthn/large_blob.rs`: `deflate_large_blob`, `inflate_large_blob`.
+- `ops/webauthn/large_blob.rs`: `deflate_large_blob`, `inflate_large_blob`
+  (inflated output capped at 4 MiB), re-exported from `ops/webauthn/mod.rs`.
+- `ops/webauthn/make_credential.rs`: reports `largeBlob: {supported}` from
+  the authenticator's unsigned extension outputs when a phone answers natively.
+
+These are the only source changes: `diff -r` against upstream at
+`UPSTREAM_COMMIT` shows exactly the files listed above, plus `Cargo.toml`
+(`pxp` from crates.io) and the dropped `examples/`.
 
 The change is meant to go upstream; once it lands and a release includes it,
 delete `vendor/` and the `[patch.crates-io]` entry.
@@ -41,3 +48,25 @@ git clone https://github.com/linux-credentials/libwebauthn /tmp/libwebauthn
 cp -r /tmp/libwebauthn/libwebauthn vendor/libwebauthn   # then re-apply the changes above
 git -C /tmp/libwebauthn rev-parse HEAD > vendor/libwebauthn/UPSTREAM_COMMIT
 ```
+
+## vendor/pxp
+
+`pxp` 0.1.0 (the hybrid/caBLE transport libwebauthn uses), copied from
+crates.io and wired in through `[patch.crates-io]`. License LGPL-2.1-or-later
+(`vendor/pxp/COPYING`).
+
+**Fast proximity check on BlueZ.** Upstream scanned for the phone's BLE
+advertisement through btleplug, which always asks BlueZ for an interleaved
+BR/EDR + LE discovery, and which reports the first advertisement from a new
+address only as `DeviceDiscovered`, without its service data, which upstream
+ignored. Many controllers then filter repeats from that address, so iPhones
+could sit on "Connecting" for tens of seconds to minutes.
+
+- `src/ble.rs`: rewritten on `bluer` (already a dependency, for L2CAP): an
+  LE-only discovery that reads the service data of every device added or
+  changed.
+- `src/advertisement.rs`: `await_advertisement` uses it.
+- `Cargo.toml`: enables bluer's `bluetoothd` feature.
+
+To check: `diff -r` against the crates.io `pxp-0.1.0` source shows only
+these three files.
