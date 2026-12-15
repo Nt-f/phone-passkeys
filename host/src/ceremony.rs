@@ -30,7 +30,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use crate::messaging::Writer;
+use crate::messaging::{SendError, Writer};
 
 #[derive(Debug, Deserialize)]
 pub struct StartRequest {
@@ -39,6 +39,11 @@ pub struct StartRequest {
     pub origin: String,
     #[serde(default, rename = "topOrigin")]
     pub top_origin: Option<String>,
+    /// Set by the extension when the requesting frame is not same-origin with
+    /// all of its ancestors, even if its origin equals the top-level origin
+    /// (A inside B inside A).
+    #[serde(default, rename = "crossOrigin")]
+    pub cross_origin: bool,
     pub options: Value,
 }
 
@@ -107,7 +112,19 @@ pub async fn run(
     match run_inner(req, psl, &writer, &cancel).await {
         Ok(credential) => {
             info!("ceremony completed");
-            writer.send(&json!({ "type": "result", "id": id, "credential": credential }));
+            let result = json!({ "type": "result", "id": id, "credential": credential });
+            if let Err(err) = writer.try_send(&result) {
+                // Without a reply the page would wait until the user gave up.
+                let message = match err {
+                    SendError::TooLarge(len) => format!(
+                        "The credential from your phone is too large to hand to the browser ({len} bytes)."
+                    ),
+                    SendError::Failed => "The credential could not be sent to the browser.".to_string(),
+                };
+                writer.send(&json!({
+                    "type": "error", "id": id, "name": "UnknownError", "message": message,
+                }));
+            }
         }
         Err(failure) => {
             warn!(name = failure.name, message = %failure.message, "ceremony failed");
@@ -131,7 +148,7 @@ async fn run_inner(
         ));
     }
 
-    let request_origin = parse_origin(&req.origin, req.top_origin.as_deref())?;
+    let request_origin = parse_origin(&req.origin, req.top_origin.as_deref(), req.cross_origin)?;
 
     // Related Origin Requests (WebAuthn L3 §5.11): lets e.g. example.co.uk use
     // a passkey registered for example.com when the RP publishes
@@ -234,10 +251,11 @@ async fn attempt(
     cancel: &CancellationToken,
     deadline: Instant,
 ) -> Result<Value, Outcome> {
-    let mut channel = device
-        .channel(ChannelSettings::default())
-        .await
-        .map_err(|e| Outcome::Retry(format!("could not open the hybrid channel: {e}")))?;
+    // Opening the channel only sets it up; the BLE wait, tunnel and handshake
+    // happen lazily during the operation, and their failures are retried there.
+    let mut channel = device.channel(ChannelSettings::default()).await.map_err(|e| {
+        Outcome::Fatal(Failure::new("UnknownError", format!("could not open the hybrid channel: {e}")))
+    })?;
     let forwarder = tokio::spawn(forward_updates(
         channel.get_ux_update_receiver(),
         id.to_string(),
@@ -378,11 +396,15 @@ fn finalize(is_create: bool, mut credential: Value) -> Value {
     credential
 }
 
-fn parse_origin(origin: &str, top_origin: Option<&str>) -> Result<RequestOrigin, Failure> {
+fn parse_origin(
+    origin: &str,
+    top_origin: Option<&str>,
+    cross_origin: bool,
+) -> Result<RequestOrigin, Failure> {
     let parsed = Origin::try_from(origin)
         .map_err(|e| Failure::new("SecurityError", format!("invalid origin {origin}: {e:?}")))?;
     match top_origin {
-        Some(top) if top != origin => {
+        Some(top) if cross_origin || top != origin => {
             let top_parsed = Origin::try_from(top).map_err(|e| {
                 Failure::new("SecurityError", format!("invalid top-level origin {top}: {e:?}"))
             })?;
@@ -465,5 +487,78 @@ fn map_ctap_error(err: CtapError) -> Outcome {
             format!("User verification is blocked on your phone ({err})."),
         ),
         other => fatal("NotAllowedError", format!("Your phone reported an error: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn failure(outcome: Outcome) -> Failure {
+        match outcome {
+            Outcome::Fatal(f) => f,
+            Outcome::Retry(r) => panic!("expected a fatal outcome, got retry: {r}"),
+        }
+    }
+
+    #[test]
+    fn finalize_fills_attachment_and_transports() {
+        let create = finalize(true, json!({ "response": { "transports": [] } }));
+        assert_eq!(create["authenticatorAttachment"], "cross-platform");
+        assert_eq!(create["response"]["transports"], json!(["hybrid"]));
+
+        let kept = finalize(
+            true,
+            json!({ "authenticatorAttachment": "platform", "response": { "transports": ["internal"] } }),
+        );
+        assert_eq!(kept["authenticatorAttachment"], "platform");
+        assert_eq!(kept["response"]["transports"], json!(["internal"]));
+
+        let get = finalize(false, json!({ "response": {} }));
+        assert_eq!(get["authenticatorAttachment"], "cross-platform");
+        assert!(get["response"].get("transports").is_none());
+    }
+
+    #[test]
+    fn same_origin_requests_have_no_top_origin() {
+        let o = parse_origin("https://example.com", None, false).unwrap();
+        assert!(!o.is_cross_origin());
+        let o = parse_origin("https://example.com", Some("https://example.com"), false).unwrap();
+        assert!(!o.is_cross_origin());
+    }
+
+    #[test]
+    fn cross_origin_frames_carry_the_top_origin() {
+        let o = parse_origin("https://idp.example", Some("https://shop.example"), false).unwrap();
+        assert!(o.is_cross_origin());
+        // A inside B inside A: same origin as the top, still cross-origin.
+        let o = parse_origin("https://a.example", Some("https://a.example"), true).unwrap();
+        assert!(o.is_cross_origin());
+    }
+
+    #[test]
+    fn invalid_origins_are_security_errors() {
+        assert_eq!(parse_origin("http://example.com", None, false).unwrap_err().name, "SecurityError");
+        assert_eq!(
+            parse_origin("https://example.com", Some("ftp://x"), true).unwrap_err().name,
+            "SecurityError"
+        );
+    }
+
+    #[test]
+    fn ctap_errors_map_to_dom_exceptions() {
+        assert_eq!(failure(map_ctap_error(CtapError::NoCredentials)).name, "NotAllowedError");
+        assert_eq!(failure(map_ctap_error(CtapError::CredentialExcluded)).name, "InvalidStateError");
+        assert_eq!(failure(map_ctap_error(CtapError::OperationDenied)).name, "NotAllowedError");
+        assert_eq!(failure(map_ctap_error(CtapError::UnsupportedAlgorithm)).name, "NotSupportedError");
+        assert_eq!(failure(map_ctap_error(CtapError::UvBlocked)).name, "NotAllowedError");
+    }
+
+    #[test]
+    fn cancellation_is_an_abort_and_ctap_errors_pass_through() {
+        let err: WebAuthnError<PxpError> = WebAuthnError::Platform(PlatformError::Cancelled);
+        assert_eq!(failure(map_webauthn_error(err)).name, "AbortError");
+        let err: WebAuthnError<PxpError> = WebAuthnError::Ctap(CtapError::NoCredentials);
+        assert_eq!(failure(map_webauthn_error(err)).message, "Your phone has no passkey for this site.");
     }
 }
