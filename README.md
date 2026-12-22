@@ -1,5 +1,12 @@
 # Phone Passkeys for Zen / Firefox on Linux
 
+> **This is a fork** of [Victorohrn/phone-passkeys](https://github.com/Victorohrn/phone-passkeys)
+> with USB security key support and other fixes. It has its own add-on ID, so the
+> addons.mozilla.org version and this one do not share a host registration:
+> install only one. Get the signed extension and the matching host from
+> [this fork's releases](https://github.com/Nt-f/phone-passkeys/releases), not
+> from the links below.
+
 Sign in with the passkeys on your phone or tablet by scanning a QR code, the way
 Chrome's "Use your phone or tablet" option works. Firefox (and therefore Zen)
 on Linux does not implement the WebAuthn *hybrid* transport (caBLE), so sites

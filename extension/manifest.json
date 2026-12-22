@@ -6,7 +6,7 @@
   "homepage_url": "https://github.com/Victorohrn/phone-passkeys",
   "browser_specific_settings": {
     "gecko": {
-      "id": "phone-passkeys@zen-extensions.local",
+      "id": "phone-passkeys-fork@zen-extensions.local",
       "strict_min_version": "140.0",
       "data_collection_permissions": {
         "required": [

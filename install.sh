@@ -24,7 +24,7 @@ done
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HOST_NAME="phone_passkeys_host"
-EXT_ID="phone-passkeys@zen-extensions.local"
+EXT_ID="phone-passkeys-fork@zen-extensions.local"
 # The host is copied out of the build tree so that `cargo clean` or moving the
 # checkout does not break the browser registration.
 INSTALL_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/phone-passkeys"
