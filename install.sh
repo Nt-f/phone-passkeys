@@ -40,12 +40,13 @@ if [ "$UNINSTALL" = 1 ]; then
   exit 0
 fi
 
-# Flatpak/Snap browsers cannot start programs outside their sandbox through
-# native messaging, and do not read ~/.mozilla.
+# Flatpak/Snap browsers can only start the host through a native messaging
+# portal or proxy, which not every desktop provides.
 for sandboxed in "$HOME/.var/app/app.zen_browser.zen" "$HOME/.var/app/org.mozilla.firefox" "$HOME/snap/firefox"; do
   if [ -d "$sandboxed" ]; then
     echo "warning: found a sandboxed browser profile in $sandboxed." >&2
-    echo "         Flatpak/Snap browsers cannot run the native host; use a distro or tarball build." >&2
+    echo "         Flatpak/Snap browsers may be unable to start the native host. If the setup page" >&2
+    echo "         does not find it, use a distro or tarball build." >&2
   fi
 done
 

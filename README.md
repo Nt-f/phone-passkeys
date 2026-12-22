@@ -82,9 +82,10 @@ not break anything), writes the native messaging manifest to
 location as Firefox), and packages the extension to `dist/phone-passkeys.xpi`.
 `./install.sh --uninstall` removes the host and its registration.
 
-Flatpak and Snap builds of Zen/Firefox cannot start native messaging hosts
-outside their sandbox, so they are not supported; use a distribution package or
-the upstream tarball build.
+Flatpak and Snap builds of Zen/Firefox run in a sandbox and can only start the
+host through a native messaging portal or proxy, which not every desktop
+provides. They are untested with this project. If the setup page cannot find the
+host there, use a distribution package or the upstream tarball build.
 
 Then in Zen:
 
