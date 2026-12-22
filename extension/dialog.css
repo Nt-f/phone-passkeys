@@ -82,7 +82,20 @@ strong { color: var(--fg); font-weight: 500; }
 .status { text-align: center; min-height: 1.5em; }
 .status.error { color: var(--danger); }
 hr { border: 0; border-top: 1px solid var(--line); margin: 2px 0; }
-.secondary-row { margin-top: 10px; }
+.secondary-row { margin-top: 10px; display: flex; flex-wrap: wrap; gap: 8px; }
+[hidden] { display: none !important; }
+.key-first hr { order: 1; }
+.key-first #phone { order: 2; }
+.key-first footer { order: 3; }
+.key-status { margin-top: 8px; color: var(--fg); font-weight: 500; }
+.key-status.error { color: var(--danger); }
+.accounts { margin-top: 10px; display: flex; flex-direction: column; gap: 6px; }
+.accounts button { text-align: left; overflow-wrap: anywhere; }
+#pin {
+  font: inherit; font-size: 14px; flex: 1; min-width: 0;
+  padding: 7px 14px; border-radius: 20px;
+  border: 1px solid var(--line); background: transparent; color: var(--fg);
+}
 footer { margin-top: auto; display: flex; justify-content: flex-end; gap: 10px; padding-top: 10px; }
 button {
   font: inherit; font-size: 14px;

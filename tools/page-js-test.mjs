@@ -150,6 +150,73 @@ await test('"use security key" falls back to the native implementation with the 
   assert.equal(r.options, options);
 });
 
+const keyOnlyRequests = {
+  'hint': ['create', { hints: ['security-key'] }],
+  'hint, unknown transports': ['get', { hints: ['security-key'], allowCredentials: [{ id: new Uint8Array(1) }] }],
+  'transports': ['get', { allowCredentials: [{ id: new Uint8Array(1), transports: ['usb', 'nfc'] }] }],
+};
+for (const [name, [cmd, publicKey]] of Object.entries(keyOnlyRequests)) {
+  await test(`security-key-only requests go straight to the browser (${name})`, async () => {
+    const before = posted.length;
+    const options = { publicKey: { challenge: new Uint8Array(1), ...publicKey } };
+    const r = await navigator.credentials[cmd](options);
+    assert.equal(r.native, cmd);
+    assert.equal(r.options, options);
+    assert.equal(posted.length, before);
+  });
+}
+
+await test('requests a phone could answer are still intercepted', async () => {
+  const id = new Uint8Array(1);
+  const requests = [
+    ['create', { hints: ['security-key', 'hybrid'] }],
+    ['create', { authenticatorSelection: { authenticatorAttachment: 'cross-platform' } }],
+    ['get', {}],
+    ['get', { allowCredentials: [{ id, transports: ['usb'] }, { id }] }],
+    ['get', { allowCredentials: [{ id, transports: ['usb'] }, { id, transports: ['hybrid'] }] }],
+    ['get', { hints: ['security-key'], allowCredentials: [{ id, transports: ['internal', 'hybrid'] }] }],
+  ];
+  for (const [cmd, publicKey] of requests) {
+    const before = nextRequest();
+    const p = navigator.credentials[cmd]({ publicKey: { challenge: id, ...publicKey } });
+    await tick();
+    const req = nextRequest();
+    assert.notEqual(req, before, JSON.stringify(publicKey));
+    reply(req.requestId, { useNative: true });
+    await p;
+  }
+});
+
+await test('after the dialog, the browser is asked again until its window has the focus', async () => {
+  const native = CredentialsContainer.prototype;
+  const saved = originalStatics.get;
+  let calls = 0;
+  let focusedAfter = 3;
+  originalStatics.get = function get(options) {
+    if (++calls < focusedAfter) return Promise.reject(new DOMException('not allowed', 'NotAllowedError'));
+    return Promise.resolve({ native: 'get', options });
+  };
+  try {
+    reload();
+    const ask = async (payload) => {
+      calls = 0;
+      const p = native.get.call(navigator.credentials, { publicKey: { challenge: new Uint8Array(1) } });
+      p.catch(() => {});
+      await tick();
+      reply(nextRequest().requestId, payload);
+      return p;
+    };
+    assert.equal((await ask({ useNative: true, afterDialog: true })).native, 'get');
+    assert.equal(calls, 3);
+    // Without a dialog in the way a refusal is the browser's answer.
+    await assert.rejects(ask({ useNative: true }), { name: 'NotAllowedError' });
+    assert.equal(calls, 1);
+  } finally {
+    originalStatics.get = saved;
+    reload();
+  }
+});
+
 await test('errors become DOMExceptions with the reported name', async () => {
   const p = navigator.credentials.get({ publicKey: { challenge: new Uint8Array([1]) } });
   await tick();

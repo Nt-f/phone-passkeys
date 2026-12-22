@@ -14,9 +14,11 @@ const HOST_NAME = 'phone_passkeys_host';
 const REQUEST_PORT = 'phone-passkeys-request';
 const DIALOG_PORT = 'phone-passkeys-dialog';
 const DIALOG_WIDTH = 460;
-const DIALOG_HEIGHT = 720;
+const DIALOG_HEIGHT = 760;
 const ERROR_LINGER_MS = 7000;
 const NATIVE_DISCONNECT_GRACE_MS = 1500;
+// How long the browser's own prompt waits for the host to let go of the keys.
+const HANDOFF_GRACE_MS = 1200;
 // The dialog opens once the host has said something, or after this delay, so a
 // missing host (request handed back to the browser) does not flash a window.
 const DIALOG_DELAY_MS = 400;
@@ -48,6 +50,15 @@ function originOf(url) {
   } catch (e) {
     return null;
   }
+}
+
+// Registrations for roaming authenticators that do not mention phones are
+// nearly always "add a security key": the dialog leads with the key.
+function prefersKey(cmd, publicKey) {
+  const selection = publicKey.authenticatorSelection;
+  if (cmd !== 'create' || !selection || selection.authenticatorAttachment !== 'cross-platform') return false;
+  const hints = Array.isArray(publicKey.hints) ? publicKey.hints : [];
+  return !hints.includes('hybrid') && !hints.includes('client-device');
 }
 
 function errorReply(name, message) {
@@ -228,6 +239,9 @@ async function startRequest(port, msg) {
     state: 'starting',
     detail: null,
     qrSvg: null,
+    key: null, // last security key status from the host
+    keyFirst: prefersKey(cmd, publicKey),
+    onHostEnded: null,
     done: false,
     lingering: false,
     hostResponded: false,
@@ -255,6 +269,7 @@ async function startRequest(port, msg) {
   req.nativePort = native;
   native.onMessage.addListener((m) => onNativeMessage(req, m));
   native.onDisconnect.addListener((p) => {
+    if (req.onHostEnded) req.onHostEnded();
     if (req.done) return;
     const err = p.error || browser.runtime.lastError;
     const message = err && err.message ? err.message : 'the native host exited unexpectedly';
@@ -286,7 +301,9 @@ async function startRequest(port, msg) {
 }
 
 function onNativeMessage(req, m) {
-  if (!m || typeof m !== 'object' || req.done) return;
+  if (!m || typeof m !== 'object') return;
+  if (req.onHostEnded && (m.type === 'error' || m.type === 'result')) req.onHostEnded();
+  if (req.done) return;
   req.hostResponded = true;
   ensureDialog(req);
   switch (m.type) {
@@ -296,6 +313,18 @@ function onNativeMessage(req, m) {
       break;
     case 'state':
       setDialogState(req, m.state, m.detail || null);
+      break;
+    case 'key':
+      req.key = {
+        state: m.state,
+        name: m.name || null,
+        detail: m.detail || null,
+        prompt: m.prompt,
+        attempts: typeof m.attempts === 'number' ? m.attempts : null,
+        accounts: Array.isArray(m.accounts) ? m.accounts : [],
+        retry: m.retry === true,
+      };
+      updateDialog(req);
       break;
     case 'result':
       finish(req, { credential: m.credential }, { completed: true });
@@ -347,6 +376,22 @@ function finish(req, reply, opts = {}) {
   }
 }
 
+// Hands the request to the browser's own prompt. Firefox refuses WebAuthn while
+// another window (our dialog) has the focus, and two programs cannot drive one
+// key, so the dialog has to be gone and the host done before the page is told.
+async function handToBrowser(req) {
+  const hostEnded = new Promise((resolve) => {
+    req.onHostEnded = resolve;
+    setTimeout(resolve, HANDOFF_GRACE_MS);
+  });
+  finish(req, null);
+  await hostEnded;
+  if (req.tabWindowId != null) {
+    await browser.windows.update(req.tabWindowId, { focused: true }).catch(() => {});
+  }
+  try { req.requestPort.postMessage({ useNative: true, afterDialog: true }); } catch (e) { /* page went away */ }
+}
+
 // ------------------------------------------------------------------ dialog
 
 function snapshot(req) {
@@ -358,12 +403,18 @@ function snapshot(req) {
     state: req.state,
     detail: req.detail,
     qrSvg: req.qrSvg,
+    key: req.key,
+    keyFirst: req.keyFirst,
   };
 }
 
 function setDialogState(req, state, detail) {
   req.state = state;
   req.detail = detail;
+  updateDialog(req);
+}
+
+function updateDialog(req) {
   if (req.dialogPort) {
     try { req.dialogPort.postMessage(snapshot(req)); } catch (e) { /* dialog closed */ }
   }
@@ -406,7 +457,15 @@ function onDialogPort(port) {
       if (!req.done) finish(req, errorReply('NotAllowedError', 'The operation either timed out or was not allowed.'));
       else closeDialog(req);
     } else if (msg.type === 'useSecurityKey') {
-      if (!req.done) finish(req, { useNative: true });
+      if (!req.done) handToBrowser(req);
+    } else if (msg.type === 'answer') {
+      // A PIN or account choice for the key; never stored or logged.
+      if (req.done || !req.key || req.key.prompt !== msg.prompt) return;
+      req.key = { state: 'busy', name: req.key.name };
+      try {
+        req.nativePort.postMessage({ type: 'answer', id: req.id, prompt: msg.prompt, value: msg.value });
+      } catch (e) { /* host went away */ }
+      updateDialog(req);
     } else if (msg.type === 'close') {
       closeDialog(req);
     }

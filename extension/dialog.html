@@ -9,7 +9,7 @@
   <main class="sheet">
     <h1 id="heading">Use a passkey</h1>
 
-    <section class="option">
+    <section id="phone" class="option">
       <div class="option-head">
         <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
           <path d="M4 8.5A2.5 2.5 0 0 1 6.5 6H8l1.2-2h5.6L16 6h1.5A2.5 2.5 0 0 1 20 8.5v8A2.5 2.5 0 0 1 17.5 19h-11A2.5 2.5 0 0 1 4 16.5z"/>
@@ -41,7 +41,7 @@
 
     <hr>
 
-    <section class="option">
+    <section id="key" class="option">
       <div class="option-head">
         <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
           <rect x="8" y="2.5" width="8" height="6" rx="1"/>
@@ -50,8 +50,17 @@
         </svg>
         <div>
           <h2>Use your security key</h2>
-          <p>Insert and touch your security key to use it for <strong class="rp"></strong></p>
-          <div class="secondary-row"><button id="use-key" type="button">Use security key</button></div>
+          <p id="key-text">Insert and touch your security key to use it for <strong class="rp"></strong></p>
+          <p id="key-status" class="key-status" role="status" hidden></p>
+          <form id="pin-form" class="secondary-row" hidden>
+            <input id="pin" type="password" autocomplete="off" aria-label="Security key PIN" placeholder="PIN" required>
+            <button type="submit">Continue</button>
+          </form>
+          <div id="accounts" class="accounts" hidden></div>
+          <div class="secondary-row">
+            <button id="use-key" type="button">Use security key</button>
+            <button id="show-phone" type="button" hidden>Use a phone instead</button>
+          </div>
         </div>
       </div>
     </section>

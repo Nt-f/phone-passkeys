@@ -1,5 +1,7 @@
-//! Runs one WebAuthn hybrid ceremony: QR code -> BLE proximity check ->
-//! tunnel to the phone -> CTAP2 makeCredential / getAssertion.
+//! Runs one WebAuthn ceremony. The phone path is the hybrid transport: QR code
+//! -> BLE proximity check -> tunnel to the phone -> CTAP2 makeCredential /
+//! getAssertion. USB security keys are asked at the same time (see
+//! `security_key`); the first to answer wins.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,10 +11,11 @@ use libwebauthn::ops::webauthn::related_origins::{
     MaxRegistrableLabels, RelatedOrigins, ReqwestRelatedOriginsSource,
 };
 use libwebauthn::ops::webauthn::{
-    GetAssertionPrepareError, GetAssertionRequest, MakeCredentialPrepareError,
+    AuthenticatorAttachment, GetAssertionPrepareError, GetAssertionRequest, MakeCredentialPrepareError,
     MakeCredentialRequest, Origin, OriginValidation, RequestOrigin, RequestSettings,
     WebAuthnIDLResponse,
 };
+use libwebauthn::proto::ctap2::Ctap2Transport;
 use libwebauthn::proto::CtapError;
 use libwebauthn::transport::hybrid::channel::{HybridUxUpdate, PxpUpdate};
 use libwebauthn::transport::hybrid::error::PxpError;
@@ -31,6 +34,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::messaging::{SendError, Writer};
+use crate::security_key::{self, KeyUi};
 
 #[derive(Debug, Deserialize)]
 pub struct StartRequest {
@@ -53,6 +57,8 @@ const MIN_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// How many fresh QR codes to issue after transport-level failures.
 const MAX_ATTEMPTS: u32 = 5;
+/// How long the losing side (phone or key) gets to shut down cleanly.
+const LOSER_GRACE: Duration = Duration::from_secs(2);
 
 /// A failure reported to the page as a DOMException.
 #[derive(Debug)]
@@ -62,7 +68,7 @@ pub struct Failure {
 }
 
 impl Failure {
-    fn new(name: &'static str, message: impl Into<String>) -> Self {
+    pub fn new(name: &'static str, message: impl Into<String>) -> Self {
         Self { name, message: message.into() }
     }
 }
@@ -74,7 +80,7 @@ enum Outcome {
     Retry(String),
 }
 
-enum Prepared {
+pub enum Prepared {
     Create(MakeCredentialRequest),
     Get(GetAssertionRequest),
 }
@@ -84,6 +90,32 @@ impl Prepared {
         match self {
             Prepared::Create(r) => r.timeout,
             Prepared::Get(r) => r.timeout,
+        }
+    }
+
+    fn set_timeout(&mut self, timeout: Duration) {
+        match self {
+            Prepared::Create(r) => r.timeout = timeout,
+            Prepared::Get(r) => r.timeout = timeout,
+        }
+    }
+
+    /// Whether a USB key can satisfy the request. If not, keys are left alone
+    /// rather than made to blink (or ask for a PIN) for nothing.
+    fn accepts_security_key(&self) -> bool {
+        match self {
+            Prepared::Create(r) => {
+                r.authenticator_attachment != Some(AuthenticatorAttachment::Platform)
+            }
+            Prepared::Get(r) => {
+                r.allow.is_empty()
+                    || r.allow.iter().any(|c| match c.transports.as_deref() {
+                        None | Some([]) => true,
+                        Some(t) => t.iter().any(|t| {
+                            !matches!(t, Ctap2Transport::Internal | Ctap2Transport::Hybrid)
+                        }),
+                    })
+            }
         }
     }
 
@@ -106,10 +138,11 @@ pub async fn run(
     req: StartRequest,
     psl: Arc<dyn PublicSuffixList>,
     writer: Arc<Writer>,
+    keys: Arc<KeyUi>,
     cancel: CancellationToken,
 ) {
     let id = req.id.clone();
-    match run_inner(req, psl, &writer, &cancel).await {
+    match run_inner(req, psl, &writer, keys, &cancel).await {
         Ok(credential) => {
             info!("ceremony completed");
             let result = json!({ "type": "result", "id": id, "credential": credential });
@@ -117,7 +150,7 @@ pub async fn run(
                 // Without a reply the page would wait until the user gave up.
                 let message = match err {
                     SendError::TooLarge(len) => format!(
-                        "The credential from your phone is too large to hand to the browser ({len} bytes)."
+                        "The credential is too large to hand to the browser ({len} bytes)."
                     ),
                     SendError::Failed => "The credential could not be sent to the browser.".to_string(),
                 };
@@ -139,15 +172,9 @@ async fn run_inner(
     req: StartRequest,
     psl: Arc<dyn PublicSuffixList>,
     writer: &Arc<Writer>,
+    keys: Arc<KeyUi>,
     cancel: &CancellationToken,
 ) -> Result<Value, Failure> {
-    if !libwebauthn::transport::hybrid::is_available().await {
-        return Err(Failure::new(
-            "NotSupportedError",
-            "No Bluetooth adapter is available. The phone passkey flow needs Bluetooth to confirm the phone is nearby.",
-        ));
-    }
-
     let request_origin = parse_origin(&req.origin, req.top_origin.as_deref(), req.cross_origin)?;
 
     // Related Origin Requests (WebAuthn L3 §5.11): lets e.g. example.co.uk use
@@ -175,7 +202,7 @@ async fn run_inner(
 
     let options_json = serde_json::to_string(&req.options)
         .map_err(|e| Failure::new("EncodingError", format!("invalid options: {e}")))?;
-    let prepared = match req.cmd.as_str() {
+    let mut prepared = match req.cmd.as_str() {
         "create" => Prepared::Create(
             MakeCredentialRequest::prepare(&request_origin, &options_json, &settings)
                 .await
@@ -199,9 +226,71 @@ async fn run_inner(
 
     let timeout = prepared.timeout().clamp(MIN_TIMEOUT, MAX_TIMEOUT);
     let deadline = Instant::now() + timeout;
-    let hint = prepared.hint();
+    prepared.set_timeout(timeout);
     let is_create = matches!(prepared, Prepared::Create(_));
+    let use_keys = prepared.accepts_security_key();
+    let use_phone = libwebauthn::transport::hybrid::is_available().await;
+    if !use_phone {
+        if !use_keys {
+            return Err(Failure::new(
+                "NotSupportedError",
+                "No Bluetooth adapter is available. The phone passkey flow needs Bluetooth to confirm the phone is nearby.",
+            ));
+        }
+        send_state(writer, &req.id, "nophone", None);
+    }
+    let prepared = Arc::new(prepared);
 
+    // Phone and security key run side by side until one of them settles the
+    // request; the other is then told to stop.
+    let phone_cancel = cancel.child_token();
+    let phone = async {
+        if use_phone {
+            run_phone(&prepared, &req.id, writer, &phone_cancel, deadline).await
+        } else {
+            tokio::select! {
+                _ = phone_cancel.cancelled() => Err(Failure::new("AbortError", "The operation was cancelled.")),
+                _ = tokio::time::sleep_until(deadline) => Err(Failure::new("NotAllowedError", "The operation timed out.")),
+            }
+        }
+    };
+    let key_cancel = cancel.child_token();
+    let key = async {
+        if use_keys {
+            security_key::run(prepared.clone(), keys, security_key::connected_keys, key_cancel.clone()).await
+        } else {
+            std::future::pending().await
+        }
+    };
+    tokio::pin!(phone, key);
+    let (credential, transport) = tokio::select! {
+        result = &mut phone => {
+            if use_keys {
+                key_cancel.cancel();
+                let _ = tokio::time::timeout(LOSER_GRACE, &mut key).await;
+            }
+            (result?, "hybrid")
+        }
+        result = &mut key => {
+            phone_cancel.cancel();
+            let _ = tokio::time::timeout(LOSER_GRACE, &mut phone).await;
+            (result?, "usb")
+        }
+    };
+    let credential = finalize(is_create, credential, transport);
+    debug!(credential = %credential, "credential returned to the browser");
+    Ok(credential)
+}
+
+/// The phone side: shows QR codes until one leads to a result.
+async fn run_phone(
+    prepared: &Prepared,
+    id: &str,
+    writer: &Arc<Writer>,
+    cancel: &CancellationToken,
+    deadline: Instant,
+) -> Result<Value, Failure> {
+    let hint = prepared.hint();
     let mut attempts = 0;
     loop {
         attempts += 1;
@@ -211,15 +300,11 @@ async fn run_inner(
         let fido = device.qr_code.to_string();
         let svg = crate::qr::render_svg(&fido)
             .map_err(|e| Failure::new("UnknownError", format!("could not render the QR code: {e}")))?;
-        writer.send(&json!({ "type": "qr", "id": req.id, "fido": fido, "svg": svg }));
-        send_state(writer, &req.id, "waiting", None);
+        writer.send(&json!({ "type": "qr", "id": id, "fido": fido, "svg": svg }));
+        send_state(writer, id, "waiting", None);
 
-        match attempt(&mut device, &prepared, &req.id, writer, cancel, deadline).await {
-            Ok(credential) => {
-                let credential = finalize(is_create, credential);
-                debug!(credential = %credential, "credential returned to the browser");
-                return Ok(credential);
-            }
+        match attempt(&mut device, prepared, id, writer, cancel, deadline).await {
+            Ok(credential) => return Ok(credential),
             Err(Outcome::Fatal(failure)) => return Err(failure),
             Err(Outcome::Retry(reason)) => {
                 if attempts >= MAX_ATTEMPTS || Instant::now() >= deadline {
@@ -229,7 +314,7 @@ async fn run_inner(
                     ));
                 }
                 warn!(%reason, attempt = attempts, "hybrid attempt failed; issuing a new QR code");
-                send_state(writer, &req.id, "restarting", Some(&reason));
+                send_state(writer, id, "restarting", Some(&reason));
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_millis(1200)) => {}
                     _ = cancel.cancelled() => {
@@ -377,7 +462,7 @@ fn send_state(writer: &Writer, id: &str, state: &str, detail: Option<&str>) {
 
 /// Fills in the members a PublicKeyCredential must expose even if the library
 /// left them out.
-fn finalize(is_create: bool, mut credential: Value) -> Value {
+fn finalize(is_create: bool, mut credential: Value, transport: &str) -> Value {
     if credential.get("authenticatorAttachment").is_none() {
         credential["authenticatorAttachment"] = json!("cross-platform");
     }
@@ -389,7 +474,7 @@ fn finalize(is_create: bool, mut credential: Value) -> Value {
                 .map(|a| a.is_empty())
                 .unwrap_or(true);
             if missing {
-                response["transports"] = json!(["hybrid"]);
+                response["transports"] = json!([transport]);
             }
         }
     }
@@ -503,20 +588,61 @@ mod tests {
 
     #[test]
     fn finalize_fills_attachment_and_transports() {
-        let create = finalize(true, json!({ "response": { "transports": [] } }));
+        let create = finalize(true, json!({ "response": { "transports": [] } }), "hybrid");
         assert_eq!(create["authenticatorAttachment"], "cross-platform");
         assert_eq!(create["response"]["transports"], json!(["hybrid"]));
 
         let kept = finalize(
             true,
             json!({ "authenticatorAttachment": "platform", "response": { "transports": ["internal"] } }),
+            "usb",
         );
         assert_eq!(kept["authenticatorAttachment"], "platform");
         assert_eq!(kept["response"]["transports"], json!(["internal"]));
 
-        let get = finalize(false, json!({ "response": {} }));
+        let get = finalize(false, json!({ "response": {} }), "hybrid");
         assert_eq!(get["authenticatorAttachment"], "cross-platform");
         assert!(get["response"].get("transports").is_none());
+    }
+
+    async fn prepare(cmd: &str, extra: Value) -> Prepared {
+        let origin = parse_origin("https://example.org", None, false).unwrap();
+        let psl = crate::suffix_list::load();
+        let settings = RequestSettings {
+            origin: OriginValidation::Validate {
+                public_suffix_list: psl.as_ref(),
+                related_origins: RelatedOrigins::Disabled,
+            },
+        };
+        let mut options = match cmd {
+            "create" => json!({
+                "challenge": "AAAA", "rp": { "id": "example.org", "name": "x" },
+                "user": { "id": "AQ", "name": "u", "displayName": "U" },
+                "pubKeyCredParams": [{ "type": "public-key", "alg": -7 }],
+            }),
+            _ => json!({ "challenge": "AAAA", "rpId": "example.org" }),
+        };
+        for (k, v) in extra.as_object().unwrap() {
+            options[k] = v.clone();
+        }
+        let options = options.to_string();
+        if cmd == "create" {
+            Prepared::Create(MakeCredentialRequest::prepare(&origin, &options, &settings).await.unwrap())
+        } else {
+            Prepared::Get(GetAssertionRequest::prepare(&origin, &options, &settings).await.unwrap())
+        }
+    }
+
+    #[tokio::test]
+    async fn keys_are_only_asked_when_they_could_answer() {
+        let allow = |t: Value| json!({ "allowCredentials": [{ "type": "public-key", "id": "AQ", "transports": t }] });
+        assert!(prepare("get", json!({})).await.accepts_security_key());
+        assert!(prepare("get", allow(json!([]))).await.accepts_security_key());
+        assert!(prepare("get", allow(json!(["usb", "nfc"]))).await.accepts_security_key());
+        assert!(!prepare("get", allow(json!(["hybrid", "internal"]))).await.accepts_security_key());
+        assert!(prepare("create", json!({})).await.accepts_security_key());
+        let platform = json!({ "authenticatorSelection": { "authenticatorAttachment": "platform" } });
+        assert!(!prepare("create", platform).await.accepts_security_key());
     }
 
     #[test]

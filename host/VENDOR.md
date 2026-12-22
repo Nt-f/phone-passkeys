@@ -34,6 +34,12 @@ because icloud.com reads device-trust keys out of the passkey's large blob.
 - `ops/webauthn/make_credential.rs`: reports `largeBlob: {supported}` from
   the authenticator's unsigned extension outputs when a phone answers natively.
 
+**Optional attestation statement (security keys).** Keys that honour
+`attestationFormatsPreference: ["none"]` may omit `attStmt` from the
+makeCredential response. Upstream rejected that as an invalid response, so
+registration failed after the touch. `proto/ctap2/model/make_credential.rs`
+now treats it as optional and substitutes the empty statement.
+
 These are the only source changes: `diff -r` against upstream at
 `UPSTREAM_COMMIT` shows exactly the files listed above, plus `Cargo.toml`
 (`pxp` from crates.io) and the dropped `examples/`.

@@ -117,8 +117,23 @@ Then in Zen:
    `instanceof`, `getClientExtensionResults()`, `toJSON()`, `getTransports()`,
    `getPublicKey()`, etc. behave as libraries expect.
 
-The dialog also offers **Use security key**, which hands the original request
-back to Firefox's own WebAuthn implementation (USB security keys keep working).
+### Security keys
+
+- **While the QR code is showing, USB security keys work too.** The host asks
+  every plugged-in key at the same time as the phone: tap it (or use its
+  fingerprint reader) and the request completes. If the key needs a PIN, or
+  holds several accounts for the site, the dialog asks. Keys can be plugged in
+  at any time. They are left alone when the site only allows phone or built-in
+  passkeys.
+- **Requests only a security key can answer go straight to the browser**, with
+  no dialog: `hints: ["security-key"]`, or an allow list whose credentials are
+  all recorded as `usb`/`nfc`/`ble`/`smart-card`.
+- **Registrations with `authenticatorAttachment: "cross-platform"`** (and no
+  phone hint) lead with the key; *Use a phone instead* shows the QR code. The
+  attachment covers phones as well, so it cannot rule them out. Sites that want
+  hardware keys only should send `hints: ["security-key"]`.
+- **Use the browser's prompt** hands the request to Firefox's own WebAuthn
+  implementation.
 
 ## Testing without a browser
 
@@ -164,11 +179,17 @@ Tests of the vendored libwebauthn (including the largeBlob patch):
   cleanly on cancel; if it happens on a successful sign-in, capture the debug
   log and the phone model.
 
+- **A security key is not noticed.** Its `/dev/hidraw*` node must be accessible
+  to you; systemd's udev rules do that for FIDO keys. *Use the browser's prompt*
+  is the fallback.
+
 ## Limitations
 
 - One request at a time; a second concurrent request is rejected.
 - No "remember this phone" (state-assisted) flow yet: every sign-in scans a QR
   code. libwebauthn supports it, so it is a natural next step.
+- Security keys are used over USB only (no NFC readers), and a PIN cannot be set
+  up from the dialog.
 - No conditional UI (passkey autofill), which would need browser integration.
 - Only `https://` origins and `http://localhost`; other origins (e.g.
   `http://127.0.0.1`) are left to the browser.

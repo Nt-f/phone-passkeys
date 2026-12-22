@@ -8,8 +8,8 @@
 // phone over the hybrid transport (QR code + BLE proximity + tunnel) through a
 // native messaging host, and the resulting credential comes back the same way.
 //
-// Anything we do not handle (conditional/autofill mediation, non-WebAuthn
-// credentials) is passed straight through to the browser's own implementation.
+// Anything we do not handle (conditional/autofill mediation, requests only a
+// security key can answer, non-WebAuthn credentials) is passed straight through to the browser's own implementation.
 (() => {
   'use strict';
 
@@ -33,6 +33,12 @@
   // (e.g. the extension was removed or updated): use the browser's own flow.
   const ACK_TIMEOUT_MS = 2000;
   const STATUS_TIMEOUT_MS = 1500;
+  // Firefox refuses WebAuthn at once unless the tab is in the focused window.
+  // After our dialog closes the focus takes a moment to come back (or the user
+  // has to click), so a refusal this quick is retried for a while.
+  const HANDOFF_REFUSAL_MS = 150;
+  const HANDOFF_RETRY_MS = 100;
+  const HANDOFF_LIMIT_MS = 15000;
 
   const proto = CredentialsContainer.prototype;
   // If this script already ran in this document (Firefox can inject content
@@ -246,6 +252,22 @@
     return hostAvailablePromise;
   }
 
+  async function callNative(cmd, thisArg, options, afterDialog) {
+    const native = cmd === 'get' ? nativeGet : nativeCreate;
+    const giveUpAt = Date.now() + HANDOFF_LIMIT_MS;
+    for (;;) {
+      const startedAt = Date.now();
+      try {
+        return await native.call(thisArg, options);
+      } catch (e) {
+        const now = Date.now();
+        const refused = e && e.name === 'NotAllowedError' && now - startedAt < HANDOFF_REFUSAL_MS;
+        if (!afterDialog || !refused || now > giveUpAt) throw e;
+      }
+      await new Promise((r) => setTimeout(r, HANDOFF_RETRY_MS));
+    }
+  }
+
   function requestViaPhone(cmd, options, thisArg) {
     const publicKey = toJsonOptions(options.publicKey);
     const signal = options.signal;
@@ -276,12 +298,7 @@
         clearTimeout(ackTimer);
         if (signal) signal.removeEventListener('abort', onAbort);
         if (msg.useNative) {
-          // The user picked the browser's built-in flow (e.g. a USB security key).
-          try {
-            resolve((cmd === 'get' ? nativeGet : nativeCreate).call(thisArg, options));
-          } catch (e) {
-            reject(e);
-          }
+          resolve(callNative(cmd, thisArg, options, msg.afterDialog === true));
           return;
         }
         if (msg.error) {
@@ -304,8 +321,28 @@
 
   // -------------------------------------------------------------- overrides
 
+  const KEY_TRANSPORTS = ['usb', 'nfc', 'ble', 'smart-card'];
+  const nonEmptyArray = (v) => Array.isArray(v) && v.length > 0;
+
+  // Whether the site only accepts a security key, so that offering a phone
+  // would be a dead end. The browser handles those requests itself.
+  // Signals: the `hints` member and, when signing in, the transports recorded
+  // for every allowed credential. A credential known to live on a phone wins
+  // over the hint, which is only a preference.
+  function securityKeyOnly(publicKey) {
+    const hinted = nonEmptyArray(publicKey.hints)
+      && publicKey.hints.includes('security-key')
+      && !publicKey.hints.some((h) => h === 'hybrid' || h === 'client-device');
+    const allowed = publicKey.allowCredentials;
+    if (!nonEmptyArray(allowed)) return hinted;
+    const transports = allowed.map((c) => (c && nonEmptyArray(c.transports) ? c.transports : null));
+    if (transports.every((t) => t && t.every((x) => KEY_TRANSPORTS.includes(x)))) return true;
+    return hinted && !transports.some((t) => t && t.some((x) => x === 'hybrid' || x === 'internal'));
+  }
+
   function shouldIntercept(options) {
-    return !!(options && typeof options === 'object' && options.publicKey && options.mediation !== 'conditional');
+    return !!(options && typeof options === 'object' && options.publicKey
+      && options.mediation !== 'conditional' && !securityKeyOnly(options.publicKey));
   }
 
   const wrappedGet = function get(options) {

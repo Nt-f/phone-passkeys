@@ -9,8 +9,8 @@ offers natively.
 
 - `page.js` (content script, `world: "MAIN"`): replaces
   `navigator.credentials.get()` / `create()` for WebAuthn (`publicKey`)
-  requests. Requests with `mediation: "conditional"` and non-WebAuthn
-  credentials are passed to the browser's own implementation untouched.
+  requests. Requests with `mediation: "conditional"`, requests only a security
+  key can answer, and non-WebAuthn credentials are passed to the browser's own implementation untouched.
 - `bridge.js` (isolated world): relays the request to the background script.
 - `policy.js` (background and isolated world): in nested frames, the
   background applies the embedder's Permissions Policy
@@ -22,7 +22,10 @@ offers natively.
   view of the frame, never page data), opens a dialog window with the QR code,
   and talks to a native messaging host.
 - `host/` (Rust, same repository, LGPL-2.1): performs the ceremony with the
-  open-source `libwebauthn` crate from the Credentials-for-Linux project.
+  open-source `libwebauthn` crate from the Credentials-for-Linux project. While
+  the QR code is shown it also asks plugged-in USB security keys. If a key needs
+  a PIN, the dialog (an extension page) asks for it and passes it to the host,
+  which sends it to the key only; it is never stored or logged.
 
 ## Why these permissions
 

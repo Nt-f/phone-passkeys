@@ -437,8 +437,11 @@ pub struct Ctap2MakeCredentialResponse {
     #[serde(index = 0x02)]
     pub authenticator_data: AuthenticatorData<Ctap2MakeCredentialsResponseExtensions>,
 
+    /// Authenticators may leave this out when they return the "none" format
+    /// (CTAP 2.2 §6.1.2).
+    #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(index = 0x03)]
-    pub attestation_statement: Ctap2AttestationStatement,
+    pub attestation_statement: Option<Ctap2AttestationStatement>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(index = 0x04)]
@@ -473,7 +476,9 @@ impl Ctap2MakeCredentialResponse {
         MakeCredentialResponse {
             format: self.format,
             authenticator_data: self.authenticator_data,
-            attestation_statement: self.attestation_statement,
+            attestation_statement: self
+                .attestation_statement
+                .unwrap_or_else(|| Ctap2AttestationStatement::None(BTreeMap::new())),
             enterprise_attestation: self.enterprise_attestation,
             large_blob_key: self.large_blob_key.map(|x| x.into_vec()),
             unsigned_extensions_output,

@@ -1,2 +1,5 @@
 host/target/
 dist/
+
+# web-ext sign bookkeeping
+.amo-upload-uuid

@@ -2,18 +2,21 @@
 //!
 //! Speaks the WebExtensions native messaging protocol on stdin/stdout
 //! (4-byte native-endian length prefix + JSON) and runs WebAuthn hybrid
-//! ("use your phone") ceremonies with libwebauthn:
+//! ("use your phone") and USB security key ceremonies with libwebauthn:
 //!
 //! browser -> host:
 //!   {"type":"ping"}
 //!   {"type":"start","id":"…","cmd":"get"|"create","origin":"https://…",
 //!    "topOrigin":"https://…"?, "options":{…WebAuthn JSON options…}}
 //!   {"type":"cancel","id":"…"}
+//!   {"type":"answer","id":"…","prompt":n,"value":"<PIN>"|<account index>}
 //!
 //! host -> browser:
 //!   {"type":"pong","version":"…","bluetooth":true|false}
 //!   {"type":"qr","id":"…","fido":"FIDO:/…","svg":"<svg…>"}
-//!   {"type":"state","id":"…","state":"waiting"|"connecting"|"connected"|"restarting","detail":"…"?}
+//!   {"type":"state","id":"…","state":"waiting"|"connecting"|"connected"|"restarting"|"nophone","detail":"…"?}
+//!   {"type":"key","id":"…","state":"absent"|"touch"|"busy"|"pin"|"choose"|"problem","name":"…"?,
+//!    "prompt":n?,"attempts":n?,"accounts":["…"]?,"retry":true?,"detail":"…"?}
 //!   {"type":"result","id":"…","credential":{…WebAuthn JSON credential…}}
 //!   {"type":"error","id":"…","name":"<DOMException name>","message":"…"}
 //!
@@ -22,6 +25,7 @@
 mod ceremony;
 mod messaging;
 mod qr;
+mod security_key;
 mod suffix_list;
 
 use std::sync::Arc;
@@ -35,10 +39,12 @@ use tracing::{info, warn};
 use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter, Layer};
 
 use messaging::Writer;
+use security_key::KeyUi;
 
 struct Active {
     id: String,
     cancel: CancellationToken,
+    keys: Arc<KeyUi>,
     handle: tokio::task::JoinHandle<()>,
 }
 
@@ -107,13 +113,18 @@ async fn handle_message(
                 Ok(req) => {
                     let cancel = CancellationToken::new();
                     let task_id = id.clone();
+                    let keys = Arc::new(KeyUi::new(id.clone(), {
+                        let writer = writer.clone();
+                        Box::new(move |msg| writer.send(&msg))
+                    }));
+                    let task_keys = keys.clone();
                     let (psl, writer, done_tx, token) =
                         (psl.clone(), writer.clone(), done_tx.clone(), cancel.clone());
                     let handle = tokio::spawn(async move {
-                        ceremony::run(req, psl, writer, token).await;
+                        ceremony::run(req, psl, writer, task_keys, token).await;
                         let _ = done_tx.send(task_id).await;
                     });
-                    *active = Some(Active { id, cancel, handle });
+                    *active = Some(Active { id, cancel, keys, handle });
                 }
                 Err(e) => writer.send(&json!({
                     "type": "error", "id": id, "name": "EncodingError",
@@ -127,6 +138,13 @@ async fn handle_message(
                 if id.is_empty() || a.id == id {
                     a.cancel.cancel();
                 }
+            }
+        }
+        "answer" => {
+            let id = v.get("id").and_then(Value::as_str).unwrap_or("");
+            let prompt = v.get("prompt").and_then(Value::as_u64);
+            if let (Some(a), Some(prompt)) = (active.as_ref().filter(|a| a.id == id), prompt) {
+                a.keys.answer(prompt, v.get("value").cloned().unwrap_or(Value::Null));
             }
         }
         other => warn!(%other, "ignoring unknown message type"),

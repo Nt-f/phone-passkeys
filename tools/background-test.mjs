@@ -121,7 +121,16 @@ function boot({ hostInstalled = true, frames = {} } = {}) {
     return port;
   }
 
-  return { state, clock, request, onMessage, flush };
+  function dialog() {
+    const port = {
+      name: 'phone-passkeys-dialog', updates: [], onMessage: event(), onDisconnect: event(),
+      postMessage: (m) => port.updates.push(m),
+    };
+    onConnect.fire(port);
+    return port;
+  }
+
+  return { state, clock, request, dialog, onMessage, flush };
 }
 
 let passed = 0;
@@ -256,6 +265,57 @@ await test('successful ceremony: dialog opens, credential is relayed, dialog clo
   assert.deepEqual(state.removedWindows, [state.windows[0].id]);
   assert.ok(!native.sent.some((m) => m.type === 'cancel'), 'a completed request is not cancelled');
   assert.equal(native.disconnected, true);
+});
+
+await test('the browser prompt is used only once the dialog and the host are out of the way', async () => {
+  const { state, clock, request, dialog } = boot();
+  const port = request();
+  const native = state.natives[0];
+  native.onMessage.fire({ type: 'qr', svg: '<svg/>' });
+  await flush();
+  dialog().onMessage.fire({ type: 'useSecurityKey' });
+  await flush();
+  assert.deepEqual(state.removedWindows, [state.windows[0].id]);
+  assert.ok(native.sent.some((m) => m.type === 'cancel'));
+  assert.equal(port.replies.length, 0, 'the host still holds the key');
+  native.onMessage.fire({ type: 'error', name: 'AbortError' });
+  await flush();
+  assert.deepEqual(plain(port.replies), [{ useNative: true, afterDialog: true }]);
+
+  // A host that never confirms does not block the handoff.
+  const second = request();
+  state.natives[1].onMessage.fire({ type: 'qr', svg: '<svg/>' });
+  await flush();
+  dialog().onMessage.fire({ type: 'useSecurityKey' });
+  await clock.advance(1300);
+  assert.deepEqual(plain(second.replies), [{ useNative: true, afterDialog: true }]);
+});
+
+await test('security key prompts reach the dialog and answers reach the host once', async () => {
+  const { state, request, dialog } = boot();
+  request();
+  const native = state.natives[0];
+  native.onMessage.fire({ type: 'key', state: 'pin', name: 'Key', prompt: 4, attempts: 8 });
+  await flush();
+  const d = dialog();
+  assert.equal(d.updates.at(-1).key.state, 'pin');
+  d.onMessage.fire({ type: 'answer', prompt: 3, value: 'old' });
+  d.onMessage.fire({ type: 'answer', prompt: 4, value: '1234' });
+  d.onMessage.fire({ type: 'answer', prompt: 4, value: '1234' });
+  const answers = native.sent.filter((m) => m.type === 'answer');
+  assert.equal(answers.length, 1);
+  assert.equal(answers[0].value, '1234');
+  assert.equal(d.updates.at(-1).key.state, 'busy');
+  assert.ok(!JSON.stringify(d.updates).includes('1234'));
+});
+
+await test('registrations for roaming authenticators lead with the key unless phones are hinted', async () => {
+  for (const [hints, expected] of [[undefined, true], [['hybrid'], false]]) {
+    const { state, request, dialog } = boot();
+    request({ cmd: 'create', publicKey: { hints, authenticatorSelection: { authenticatorAttachment: 'cross-platform' } } });
+    state.natives[0].onMessage.fire({ type: 'qr', svg: '<svg/>' });
+    assert.equal(dialog().updates[0].keyFirst, expected);
+  }
 });
 
 await test('a second concurrent request is rejected', async () => {
